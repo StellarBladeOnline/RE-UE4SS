@@ -227,6 +227,10 @@ namespace RC
         auto fire_on_lua_stop_for_self() -> void;
 
       public:
+        // "0x<address>: <16 bytes>" at GameEngine::Tick. Call only when UE4SSRuntime::IsEngineTickAvailable().
+        static auto engine_tick_entry_bytes() -> StringType;
+
+      public:
         auto start_mod() -> void override;
         auto uninstall() -> void override;
 
