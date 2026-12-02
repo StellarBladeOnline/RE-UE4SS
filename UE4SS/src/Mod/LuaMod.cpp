@@ -62,6 +62,7 @@
 #include <UnrealCustom/CustomProperty.hpp>
 #include <UE4SSRuntime.hpp>
 #include <Unreal/UnrealInitializer.hpp>
+#include <Unreal/UEngine.hpp>
 
 #if PLATFORM_WINDOWS
 #include <Unreal/Core/Windows/AllowWindowsPlatformTypes.hpp>
@@ -4141,11 +4142,14 @@ Overloads:
         }
     }
 
+    static std::atomic<bool> s_engine_tick_hook_ran{}; // For engine_tick_watchdog below.
+
     auto static engine_tick_hook([[maybe_unused]] Unreal::Hook::TCallbackIterationData<void>& CallbackIterationData,
                                  [[maybe_unused]] Unreal::UEngine* Context,
                                  [[maybe_unused]] float DeltaSeconds,
                                  [[maybe_unused]] bool bIdle) -> void
     {
+        s_engine_tick_hook_ran.store(true, std::memory_order_relaxed);
         std::lock_guard<std::recursive_mutex> execution_guard{LuaMod::m_game_thread_execution_mutex};
         {
             std::lock_guard<std::recursive_mutex> guard{LuaMod::m_thread_actions_mutex};
@@ -4179,6 +4183,100 @@ Overloads:
         }
     }
 
+    // EngineTick fallback. Another module's hook on UGameEngine::Tick can leave UE4SS's EngineTick hook in place but never reached, so
+    // EngineTick actions would wait for ever. When engine_tick_hook has not run 20 s after the first ProcessEvent seen by
+    // engine_tick_watchdog, EngineTick actions that wait on time switch to ProcessEvent, as in UE4SS 3.x. Frame delays stay on EngineTick.
+    static std::atomic<bool> s_engine_tick_fallback{};
+    static std::atomic<int64_t> s_first_process_event_ns{}; // steady_clock; 0 until the watchdog's first call.
+
+    static auto engine_tick_fallback_due(bool tick_ran, int64_t first_process_event_ns, int64_t now_ns) -> bool
+    {
+        constexpr int64_t wait_ns = 20'000'000'000;
+        return !tick_ran && first_process_event_ns != 0 && now_ns - first_process_event_ns >= wait_ns;
+    }
+
+    static auto game_thread_method(GameThreadExecutionMethod method) -> GameThreadExecutionMethod
+    {
+        return method == GameThreadExecutionMethod::EngineTick && s_engine_tick_fallback.load(std::memory_order_acquire)
+                       ? GameThreadExecutionMethod::ProcessEvent
+                       : method;
+    }
+
+    auto LuaMod::engine_tick_entry_bytes() -> StringType
+    {
+        const auto entry = static_cast<const uint8_t*>(Unreal::UEngine::TickInternal.get_function_address());
+        auto bytes = fmt::format(STR("{}:"), static_cast<const void*>(entry));
+        for (int i = 0; i < 16; ++i)
+        {
+            bytes += fmt::format(STR(" {:02X}"), entry[i]);
+        }
+        return bytes;
+    }
+
+    // Moves the queued EngineTick actions to ProcessEvent. Runs on every watchdog call after the switch: a thread that read the
+    // flag just before the switch can still queue on EngineTick.
+    static auto move_engine_tick_actions_to_process_event() -> void
+    {
+        std::lock_guard<std::recursive_mutex> guard{LuaMod::m_thread_actions_mutex};
+        // The pending queue is safe even while process_event_hook iterates; it merges it at its end.
+        for (auto* from : {&LuaMod::m_engine_tick_actions, &LuaMod::m_pending_engine_tick_actions})
+        {
+            LuaMod::m_pending_game_thread_actions.insert(LuaMod::m_pending_game_thread_actions.end(),
+                                                         std::make_move_iterator(from->begin()),
+                                                         std::make_move_iterator(from->end()));
+            from->clear();
+        }
+        for (auto* actions : {&LuaMod::m_delayed_game_thread_actions, &LuaMod::m_pending_delayed_game_thread_actions})
+        {
+            for (auto& action : *actions)
+            {
+                if (action.method == GameThreadExecutionMethod::EngineTick && action.delay_frames == 0)
+                {
+                    action.method = GameThreadExecutionMethod::ProcessEvent;
+                }
+            }
+        }
+    }
+
+    auto static engine_tick_watchdog(Unreal::Hook::TCallbackIterationData<void>& CallbackIterationData,
+                                     Unreal::UObject* Context,
+                                     Unreal::UFunction* Function,
+                                     void* Parms) -> void
+    {
+        if (!s_engine_tick_fallback.load(std::memory_order_acquire))
+        {
+            const bool tick_ran = s_engine_tick_hook_ran.load(std::memory_order_relaxed);
+            if (tick_ran)
+            {
+                return;
+            }
+            const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            int64_t first_ns = 0;
+            if (s_first_process_event_ns.compare_exchange_strong(first_ns, now_ns))
+            {
+                first_ns = now_ns;
+            }
+            if (!engine_tick_fallback_due(tick_ran, first_ns, now_ns))
+            {
+                return;
+            }
+            if (!s_engine_tick_fallback.exchange(true, std::memory_order_acq_rel))
+            {
+                Output::send<LogLevel::Warning>(STR("[EngineTick] EngineTick hook never ran; ExecuteInGameThread falls back to ProcessEvent. "
+                                                    "GameEngine::Tick {}\n"),
+                                                LuaMod::engine_tick_entry_bytes());
+            }
+        }
+        // Same try as process_event_hook: never wait on the game thread's locks here.
+        std::unique_lock<std::recursive_mutex> execution_guard{LuaMod::m_game_thread_execution_mutex, std::try_to_lock};
+        if (!execution_guard.owns_lock())
+        {
+            return;
+        }
+        move_engine_tick_actions_to_process_event();
+        process_event_hook(CallbackIterationData, Context, Function, Parms);
+    }
+
     // Local convenience wrappers for Capabilities functions
     static auto is_engine_tick_hook_available() -> bool
     {
@@ -4197,6 +4295,10 @@ Overloads:
         {
             Unreal::Hook::RegisterEngineTickPreCallback(engine_tick_hook, {false, false, STR("UE4SS"), STR("LuaModImpl")});
             m_is_engine_tick_hooked = true;
+            if (is_engine_tick_hook_available() && is_process_event_hook_available())
+            {
+                Unreal::Hook::RegisterProcessEventPreCallback(engine_tick_watchdog, {false, false, STR("UE4SS"), STR("EngineTickWatchdog")});
+            }
         }
     }
 
@@ -4358,6 +4460,7 @@ Overloads:
             {
                 lua.throw_error(error_overload_not_found);
             }
+            method = game_thread_method(method);
 
             const auto mod = get_mod_ref(lua);
 
@@ -4442,7 +4545,7 @@ Overloads:
             const auto mod = get_mod_ref(lua);
 
             // Use default method from config, fall back to the other if unavailable
-            GameThreadExecutionMethod method = LuaMod::m_default_game_thread_method;
+            GameThreadExecutionMethod method = game_thread_method(LuaMod::m_default_game_thread_method);
             if (method == GameThreadExecutionMethod::EngineTick)
             {
                 LuaMod::ensure_engine_tick_hooked();
@@ -4581,7 +4684,7 @@ Overloads:
             const auto mod = get_mod_ref(lua);
 
             // Use default method from config, fall back to the other if unavailable
-            GameThreadExecutionMethod method = LuaMod::m_default_game_thread_method;
+            GameThreadExecutionMethod method = game_thread_method(LuaMod::m_default_game_thread_method);
             if (method == GameThreadExecutionMethod::EngineTick)
             {
                 LuaMod::ensure_engine_tick_hooked();
@@ -4743,7 +4846,7 @@ Overloads:
             const auto mod = get_mod_ref(lua);
 
             // Use default method from config, fall back to the other if unavailable
-            GameThreadExecutionMethod method = LuaMod::m_default_game_thread_method;
+            GameThreadExecutionMethod method = game_thread_method(LuaMod::m_default_game_thread_method);
             if (method == GameThreadExecutionMethod::EngineTick)
             {
                 LuaMod::ensure_engine_tick_hooked();

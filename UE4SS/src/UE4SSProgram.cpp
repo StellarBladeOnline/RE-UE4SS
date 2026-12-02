@@ -889,6 +889,11 @@ namespace RC
         cpp_mods_done_loading.notify_one();
         // Continuous scanning, and finish initializing after the game thread is unlocked.
         Unreal::UnrealInitializer::Initialize(config);
+        if (UE4SSRuntime::IsEngineTickAvailable())
+        {
+            // What another module's hook on GameEngine::Tick finds there; compare with the EngineTick fallback warning.
+            Output::send(STR("[EngineTick] GameEngine::Tick {} after UE4SS init\n"), LuaMod::engine_tick_entry_bytes());
+        }
 
         output_all_member_offsets(IsCoalesced::Yes);
 
